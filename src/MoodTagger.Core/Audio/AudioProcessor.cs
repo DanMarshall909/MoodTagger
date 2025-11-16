@@ -1,6 +1,9 @@
+using MathNet.Numerics;
+using MathNet.Numerics.IntegralTransforms;
 using MoodTagger.Core.Models;
 using MoodTagger.Core.Utils;
 using NAudio.Wave;
+using Complex = System.Numerics.Complex;
 
 namespace MoodTagger.Core.Audio;
 
@@ -130,12 +133,14 @@ public class AudioProcessor
             waveformData = DownsampleArray(buffer, 10000);
 
             // Calculate basic features
-            CalculateBasicFeatures(buffer, ref rmsEnergy, ref zeroCrossingRate, ref energyEnvelope,
-                ref bassPresence, ref midPresence, ref highPresence);
+            CalculateBasicFeatures(buffer, reader.WaveFormat.SampleRate, ref rmsEnergy,
+                ref zeroCrossingRate, ref energyEnvelope, ref bassPresence,
+                ref midPresence, ref highPresence);
 
-            // Calculate spectral features
-            CalculateSpectralFeatures(buffer, ref spectralCentroid, ref spectralFlux,
-                ref spectralRolloff, ref spectralFlatness);
+            // Calculate spectral features using FFT
+            CalculateSpectralFeaturesFFT(buffer, reader.WaveFormat.SampleRate,
+                ref spectralCentroid, ref spectralFlux, ref spectralRolloff,
+                ref spectralFlatness, ref spectralData, ref mfccCoefficients);
 
             // Calculate rhythm features
             CalculateRhythmFeatures(buffer, ref rhythmStrength, ref rhythmRegularity,
@@ -157,10 +162,6 @@ public class AudioProcessor
                         bpm = 128;
                 }
             }
-
-            // Initialize spectral data and MFCC coefficients
-            spectralData = new float[1000]; // Placeholder
-            mfccCoefficients = new float[13]; // Placeholder
         }
         catch (Exception ex)
         {
@@ -248,15 +249,16 @@ public class AudioProcessor
     ///     Calculates basic audio features
     /// </summary>
     /// <param name="buffer">Audio buffer</param>
+    /// <param name="sampleRate">Sample rate</param>
     /// <param name="rmsEnergy">RMS energy output</param>
     /// <param name="zeroCrossingRate">Zero crossing rate output</param>
     /// <param name="energyEnvelope">Energy envelope output</param>
     /// <param name="bassPresence">Bass presence output</param>
     /// <param name="midPresence">Mid presence output</param>
     /// <param name="highPresence">High presence output</param>
-    private void CalculateBasicFeatures(float[] buffer, ref float rmsEnergy, ref float zeroCrossingRate,
-        ref float[] energyEnvelope, ref float bassPresence,
-        ref float midPresence, ref float highPresence)
+    private void CalculateBasicFeatures(float[] buffer, int sampleRate, ref float rmsEnergy,
+        ref float zeroCrossingRate, ref float[] energyEnvelope,
+        ref float bassPresence, ref float midPresence, ref float highPresence)
     {
         // Calculate RMS energy
         float sumSquared = 0;
@@ -287,85 +289,305 @@ public class AudioProcessor
             energyEnvelope[i] = sum / (endIdx - startIdx);
         }
 
-        // Calculate frequency band energy
-        CalculateFrequencyBandEnergy(zeroCrossingRate, ref bassPresence, ref midPresence, ref highPresence);
+        // Calculate frequency band energy using FFT
+        CalculateFrequencyBandEnergyFFT(buffer, sampleRate, ref bassPresence,
+            ref midPresence, ref highPresence);
     }
 
     /// <summary>
-    ///     Calculates energy in different frequency bands
+    ///     Calculates energy in different frequency bands using FFT
     /// </summary>
-    /// <param name="zeroCrossingRate">Zero crossing rate</param>
+    /// <param name="buffer">Audio buffer</param>
+    /// <param name="sampleRate">Sample rate</param>
     /// <param name="bassPresence">Bass presence output</param>
     /// <param name="midPresence">Mid presence output</param>
     /// <param name="highPresence">High presence output</param>
-    private void CalculateFrequencyBandEnergy(float zeroCrossingRate, ref float bassPresence,
-        ref float midPresence, ref float highPresence)
+    private void CalculateFrequencyBandEnergyFFT(float[] buffer, int sampleRate,
+        ref float bassPresence, ref float midPresence, ref float highPresence)
     {
-        // This is a simplified version - in a real implementation, 
-        // we would use FFT to calculate energy in different frequency bands
+        const int fftSize = 2048;
+        int hopSize = fftSize / 2;
+        int numFrames = Math.Max(1, (buffer.Length - fftSize) / hopSize + 1);
 
-        // For now, use zero-crossing rate as a rough approximation
-        // Higher zero-crossing rate generally means more high-frequency content
+        float totalBassEnergy = 0;
+        float totalMidEnergy = 0;
+        float totalHighEnergy = 0;
+        float totalEnergy = 0;
 
-        bassPresence = 1.0f - zeroCrossingRate * 5; // Rough approximation
-        bassPresence = Math.Max(0, Math.Min(1, bassPresence));
+        for (int frame = 0; frame < numFrames; frame++)
+        {
+            int startIdx = frame * hopSize;
+            if (startIdx + fftSize > buffer.Length)
+                break;
 
-        midPresence = 1.0f - Math.Abs(zeroCrossingRate * 10 - 1); // Rough approximation
-        midPresence = Math.Max(0, Math.Min(1, midPresence));
+            // Extract frame and apply Hamming window
+            var frameData = new Complex[fftSize];
+            for (int i = 0; i < fftSize; i++)
+            {
+                double window = 0.54 - 0.46 * Math.Cos(2 * Math.PI * i / (fftSize - 1));
+                frameData[i] = new Complex(buffer[startIdx + i] * window, 0);
+            }
 
-        highPresence = zeroCrossingRate * 5; // Rough approximation
-        highPresence = Math.Max(0, Math.Min(1, highPresence));
+            // Perform FFT
+            Fourier.Forward(frameData, FourierOptions.Asymmetric);
+
+            // Calculate magnitude spectrum and energy in frequency bands
+            // Bass: 20-250 Hz, Mid: 250-4000 Hz, High: 4000-20000 Hz
+            int bassMaxBin = (int)(250.0 * fftSize / sampleRate);
+            int midMaxBin = (int)(4000.0 * fftSize / sampleRate);
+            int highMaxBin = Math.Min(fftSize / 2, (int)(20000.0 * fftSize / sampleRate));
+
+            for (int i = 0; i < highMaxBin; i++)
+            {
+                double magnitude = frameData[i].Magnitude;
+                double energy = magnitude * magnitude;
+
+                if (i < bassMaxBin)
+                    totalBassEnergy += (float)energy;
+                else if (i < midMaxBin)
+                    totalMidEnergy += (float)energy;
+                else
+                    totalHighEnergy += (float)energy;
+
+                totalEnergy += (float)energy;
+            }
+        }
+
+        // Normalize by total energy
+        if (totalEnergy > 0)
+        {
+            bassPresence = totalBassEnergy / totalEnergy;
+            midPresence = totalMidEnergy / totalEnergy;
+            highPresence = totalHighEnergy / totalEnergy;
+        }
+        else
+        {
+            bassPresence = 0.33f;
+            midPresence = 0.33f;
+            highPresence = 0.33f;
+        }
     }
 
     /// <summary>
-    ///     Calculates spectral features
+    ///     Calculates spectral features using FFT
     /// </summary>
     /// <param name="buffer">Audio buffer</param>
+    /// <param name="sampleRate">Sample rate</param>
     /// <param name="spectralCentroid">Spectral centroid output</param>
     /// <param name="spectralFlux">Spectral flux output</param>
     /// <param name="spectralRolloff">Spectral rolloff output</param>
     /// <param name="spectralFlatness">Spectral flatness output</param>
-    private void CalculateSpectralFeatures(float[] buffer, ref float spectralCentroid,
-        ref float spectralFlux, ref float spectralRolloff,
-        ref float spectralFlatness)
+    /// <param name="spectralData">Spectral data output</param>
+    /// <param name="mfccCoefficients">MFCC coefficients output</param>
+    private void CalculateSpectralFeaturesFFT(float[] buffer, int sampleRate,
+        ref float spectralCentroid, ref float spectralFlux, ref float spectralRolloff,
+        ref float spectralFlatness, ref float[] spectralData, ref float[] mfccCoefficients)
     {
-        // In a real implementation, we would use FFT to calculate spectral features
-        // For this simplified version, we'll use approximations
+        const int fftSize = 2048;
+        int hopSize = fftSize / 2;
+        int numFrames = Math.Max(1, (buffer.Length - fftSize) / hopSize + 1);
 
-        // Calculate zero-crossing rate for approximation
-        var zeroCrossings = 0;
-        for (var i = 1; i < buffer.Length; i++)
-            if ((buffer[i] >= 0 && buffer[i - 1] < 0) || (buffer[i] < 0 && buffer[i - 1] >= 0))
-                zeroCrossings++;
+        float sumCentroid = 0;
+        float sumFlux = 0;
+        float sumRolloff = 0;
+        float sumFlatness = 0;
+        int validFrames = 0;
 
-        float zcr = (float)zeroCrossings / buffer.Length;
+        // Store average magnitude spectrum for spectral data
+        var avgSpectrum = new float[fftSize / 2];
+        float[] previousMagnitude = new float[fftSize / 2];
 
-        // Spectral centroid approximation based on zero-crossing rate
-        spectralCentroid = zcr * 10000;
+        // For MFCC calculation
+        const int numMelFilters = 26;
+        const int numMfccCoeffs = 13;
+        var melFilterBank = CreateMelFilterBank(numMelFilters, fftSize, sampleRate);
+        var mfccAccumulator = new float[numMfccCoeffs];
 
-        // Spectral flux approximation
-        spectralFlux = CalculateSpectralFluxApproximation(buffer);
+        for (int frame = 0; frame < numFrames; frame++)
+        {
+            int startIdx = frame * hopSize;
+            if (startIdx + fftSize > buffer.Length)
+                break;
 
-        // Spectral rolloff approximation
-        spectralRolloff = zcr * 15000;
+            // Extract frame and apply Hamming window
+            var frameData = new Complex[fftSize];
+            for (int i = 0; i < fftSize; i++)
+            {
+                double window = 0.54 - 0.46 * Math.Cos(2 * Math.PI * i / (fftSize - 1));
+                frameData[i] = new Complex(buffer[startIdx + i] * window, 0);
+            }
 
-        // Spectral flatness approximation
-        spectralFlatness = 0.5f; // Default value
+            // Perform FFT
+            Fourier.Forward(frameData, FourierOptions.Asymmetric);
+
+            // Calculate magnitude spectrum
+            var magnitude = new float[fftSize / 2];
+            for (int i = 0; i < fftSize / 2; i++)
+            {
+                magnitude[i] = (float)frameData[i].Magnitude;
+                avgSpectrum[i] += magnitude[i];
+            }
+
+            // Calculate spectral centroid
+            float weightedSum = 0;
+            float magnitudeSum = 0;
+            for (int i = 0; i < magnitude.Length; i++)
+            {
+                float frequency = i * sampleRate / (float)fftSize;
+                weightedSum += frequency * magnitude[i];
+                magnitudeSum += magnitude[i];
+            }
+            if (magnitudeSum > 0)
+                sumCentroid += weightedSum / magnitudeSum;
+
+            // Calculate spectral flux (difference from previous frame)
+            if (frame > 0)
+            {
+                float flux = 0;
+                for (int i = 0; i < magnitude.Length; i++)
+                {
+                    float diff = magnitude[i] - previousMagnitude[i];
+                    flux += diff * diff;
+                }
+                sumFlux += (float)Math.Sqrt(flux);
+            }
+
+            // Calculate spectral rolloff (frequency below which 85% of energy is contained)
+            float targetEnergy = magnitudeSum * 0.85f;
+            float cumulativeEnergy = 0;
+            int rolloffBin = 0;
+            for (int i = 0; i < magnitude.Length; i++)
+            {
+                cumulativeEnergy += magnitude[i];
+                if (cumulativeEnergy >= targetEnergy)
+                {
+                    rolloffBin = i;
+                    break;
+                }
+            }
+            sumRolloff += rolloffBin * sampleRate / (float)fftSize;
+
+            // Calculate spectral flatness (geometric mean / arithmetic mean)
+            double geometricMean = 0;
+            double arithmeticMean = 0;
+            int count = 0;
+            for (int i = 0; i < magnitude.Length; i++)
+            {
+                if (magnitude[i] > 1e-10f)
+                {
+                    geometricMean += Math.Log(magnitude[i]);
+                    arithmeticMean += magnitude[i];
+                    count++;
+                }
+            }
+            if (count > 0)
+            {
+                geometricMean = Math.Exp(geometricMean / count);
+                arithmeticMean /= count;
+                if (arithmeticMean > 0)
+                    sumFlatness += (float)(geometricMean / arithmeticMean);
+            }
+
+            // Calculate MFCC for this frame
+            var melSpectrum = new float[numMelFilters];
+            for (int i = 0; i < numMelFilters; i++)
+            {
+                for (int j = 0; j < fftSize / 2; j++)
+                    melSpectrum[i] += magnitude[j] * melFilterBank[i, j];
+
+                // Take log
+                melSpectrum[i] = (float)Math.Log(Math.Max(melSpectrum[i], 1e-10f));
+            }
+
+            // Apply DCT to get MFCC coefficients
+            for (int i = 0; i < numMfccCoeffs; i++)
+            {
+                float sum = 0;
+                for (int j = 0; j < numMelFilters; j++)
+                    sum += melSpectrum[j] * (float)Math.Cos(Math.PI * i * (j + 0.5) / numMelFilters);
+                mfccAccumulator[i] += sum;
+            }
+
+            Array.Copy(magnitude, previousMagnitude, magnitude.Length);
+            validFrames++;
+        }
+
+        // Average the features
+        if (validFrames > 0)
+        {
+            spectralCentroid = sumCentroid / validFrames;
+            spectralFlux = sumFlux / Math.Max(1, validFrames - 1);
+            spectralRolloff = sumRolloff / validFrames;
+            spectralFlatness = sumFlatness / validFrames;
+
+            for (int i = 0; i < avgSpectrum.Length; i++)
+                avgSpectrum[i] /= validFrames;
+
+            for (int i = 0; i < numMfccCoeffs; i++)
+                mfccAccumulator[i] /= validFrames;
+        }
+
+        // Downsample spectral data for storage
+        spectralData = DownsampleArray(avgSpectrum, 1000);
+        mfccCoefficients = mfccAccumulator;
     }
 
     /// <summary>
-    ///     Calculates an approximation of spectral flux
+    ///     Creates a Mel filter bank for MFCC calculation
     /// </summary>
-    /// <param name="buffer">Audio buffer</param>
-    /// <returns>Spectral flux approximation</returns>
-    private float CalculateSpectralFluxApproximation(float[] buffer)
+    /// <param name="numFilters">Number of Mel filters</param>
+    /// <param name="fftSize">FFT size</param>
+    /// <param name="sampleRate">Sample rate</param>
+    /// <returns>Mel filter bank matrix</returns>
+    private float[,] CreateMelFilterBank(int numFilters, int fftSize, int sampleRate)
     {
-        // Calculate average difference between consecutive samples
-        float sum = 0;
-        for (var i = 1; i < buffer.Length; i++) sum += Math.Abs(buffer[i] - buffer[i - 1]);
+        float minMel = HzToMel(0);
+        float maxMel = HzToMel(sampleRate / 2.0f);
+        var melPoints = new float[numFilters + 2];
 
-        return sum / (buffer.Length - 1);
+        for (int i = 0; i < melPoints.Length; i++)
+            melPoints[i] = minMel + (maxMel - minMel) * i / (melPoints.Length - 1);
+
+        var hzPoints = new float[melPoints.Length];
+        for (int i = 0; i < melPoints.Length; i++)
+            hzPoints[i] = MelToHz(melPoints[i]);
+
+        var binPoints = new int[melPoints.Length];
+        for (int i = 0; i < melPoints.Length; i++)
+            binPoints[i] = (int)Math.Floor((fftSize + 1) * hzPoints[i] / sampleRate);
+
+        var filterBank = new float[numFilters, fftSize / 2];
+        for (int i = 0; i < numFilters; i++)
+        {
+            int start = binPoints[i];
+            int center = binPoints[i + 1];
+            int end = binPoints[i + 2];
+
+            for (int j = start; j < center; j++)
+                if (center > start)
+                    filterBank[i, j] = (float)(j - start) / (center - start);
+
+            for (int j = center; j < end; j++)
+                if (end > center)
+                    filterBank[i, j] = (float)(end - j) / (end - center);
+        }
+
+        return filterBank;
     }
+
+    /// <summary>
+    ///     Converts frequency in Hz to Mel scale
+    /// </summary>
+    /// <param name="hz">Frequency in Hz</param>
+    /// <returns>Frequency in Mel scale</returns>
+    private float HzToMel(float hz) => 2595.0f * (float)Math.Log10(1 + hz / 700.0f);
+
+    /// <summary>
+    ///     Converts frequency in Mel scale to Hz
+    /// </summary>
+    /// <param name="mel">Frequency in Mel scale</param>
+    /// <returns>Frequency in Hz</returns>
+    private float MelToHz(float mel) => 700.0f * ((float)Math.Pow(10, mel / 2595.0f) - 1);
 
     /// <summary>
     ///     Calculates rhythm features
